@@ -1,0 +1,379 @@
+import os
+import io
+import json
+import math
+import asyncio
+import sqlite3
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import matplotlib.pyplot as plt
+import aiohttp
+import discord
+from discord.ext import commands, tasks
+
+# configuracion basica papu :v
+
+DATA_DB = "data.db"
+CONFIG_JSON = "config.json"
+ARG_TZ = ZoneInfo("America/Argentina/Buenos_Aires")
+DEFAULT_COIN_ID = "ripple"
+DEFAULT_INTERVAL_MIN = 5
+DEFAULT_THRESH_NORMAL = 3.0
+DEFAULT_THRESH_HIGH = 7.0
+
+intents = discord.Intents.default()
+intents.message_content = True
+
+bot = commands.Bot(command_prefix="!", intents=intents, help_command=None,
+                   allowed_mentions=discord.AllowedMentions(everyone=True))
+
+state = {
+    "coin_id": DEFAULT_COIN_ID,
+    "channel_id": None,
+    "interval_min": DEFAULT_INTERVAL_MIN,
+    "thresh_normal": DEFAULT_THRESH_NORMAL,
+    "thresh_high": DEFAULT_THRESH_HIGH,
+}
+
+last_price_usd = None
+last_check_time = None
+last_daily_date = None
+
+# Persistencia de config
+
+def load_config():
+    global state
+    if os.path.exists(CONFIG_JSON):
+        try:
+            with open(CONFIG_JSON, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                state.update(data)
+        except Exception:
+            pass
+
+def save_config():
+    with open(CONFIG_JSON, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+
+# DB para historial (SQLite)
+
+def init_db():
+    con = sqlite3.connect(DATA_DB)
+    cur = con.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS price_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts_utc TEXT NOT NULL,
+            date_local TEXT NOT NULL,
+            coin_id TEXT NOT NULL,
+            price_usd REAL NOT NULL,
+            price_ars REAL NOT NULL,
+            source TEXT NOT NULL
+        )
+    """)
+    con.commit()
+    con.close()
+
+def insert_price_row(coin_id: str, price_usd: float, price_ars: float, source: str = "coingecko"):
+    con = sqlite3.connect(DATA_DB)
+    cur = con.cursor()
+    now_utc = datetime.now(timezone.utc).isoformat()
+    now_local = datetime.now(ARG_TZ).strftime("%Y-%m-%d")
+    cur.execute(
+        "INSERT INTO price_history (ts_utc, date_local, coin_id, price_usd, price_ars, source) VALUES (?, ?, ?, ?, ?, ?)",
+        (now_utc, now_local, coin_id, price_usd, price_ars, source)
+    )
+    con.commit()
+    con.close()
+
+def get_history_df(days: int | None = None, coin_id: str | None = None) -> pd.DataFrame:
+    con = sqlite3.connect(DATA_DB)
+    query = "SELECT ts_utc, date_local, coin_id, price_usd, price_ars, source FROM price_history"
+    params = []
+    where = []
+    if coin_id:
+        where.append("coin_id = ?")
+        params.append(coin_id)
+    if where:
+        query += " WHERE " + " AND ".join(where)
+    query += " ORDER BY ts_utc ASC"
+    df = pd.read_sql_query(query, con, params=params)
+    con.close()
+    if not df.empty:
+        df["ts_utc"] = pd.to_datetime(df["ts_utc"])
+        if days:
+            cutoff = pd.Timestamp.now(ARG_TZ).date() - pd.Timedelta(days=days)
+            df = df[df["date_local"] >= cutoff.strftime("%Y-%m-%d")]
+    return df
+
+# CoinGecko API (solo /simple/price)
+
+COINGECKO_BASE = "https://api.coingecko.com/api/v3"
+
+async def fetch_json(session: aiohttp.ClientSession, url: str, params: dict | None = None):
+    for attempt in range(3):
+        try:
+            async with session.get(url, params=params, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                resp.raise_for_status()
+                return await resp.json()
+        except Exception:
+            if attempt == 2:
+                raise
+            await asyncio.sleep(1 + attempt)
+
+async def get_prices(session: aiohttp.ClientSession, coin_id: str):
+    url = f"{COINGECKO_BASE}/simple/price"
+    params = {"ids": coin_id, "vs_currencies": "usd,ars"}
+    data = await fetch_json(session, url, params)
+    if coin_id not in data:
+        raise ValueError(f"CoinGecko no devolvió datos para '{coin_id}'")
+    usd = float(data[coin_id].get("usd", math.nan))
+    ars = float(data[coin_id].get("ars", math.nan))
+    return usd, ars
+
+# Gráficos (matplotlib)
+
+def make_line_plot_png(df: pd.DataFrame, title: str) -> bytes:
+    fig, ax = plt.subplots(figsize=(8, 3))
+    if not df.empty:
+        df_sorted = df.sort_values("ts_utc")
+        ax.plot(pd.to_datetime(df_sorted["ts_utc"]), df_sorted["price_usd"])
+        ax.set_title(title)
+        ax.set_xlabel("Hora (ARG)")
+        ax.set_ylabel("USD")
+    else:
+        ax.text(0.5, 0.5, "Sin datos para graficar", ha="center", va="center")
+        ax.set_axis_off()
+    fig.autofmt_xdate()
+    buf = io.BytesIO()
+    plt.tight_layout()
+    plt.savefig(buf, format="png", dpi=140)
+    plt.close(fig)
+    buf.seek(0)
+    return buf.read()
+
+# Monitor automático
+
+@tasks.loop(minutes=DEFAULT_INTERVAL_MIN)
+async def monitor_task():
+    global last_price_usd, last_check_time, last_daily_date
+    if not state.get("channel_id"):
+        return
+    channel = bot.get_channel(state["channel_id"])
+    if channel is None:
+        return
+
+    coin_id = state["coin_id"]
+    interval = state["interval_min"]
+
+    async with aiohttp.ClientSession() as session:
+        try:
+            usd, ars = await get_prices(session, coin_id)
+        except Exception as e:
+            await channel.send(f"@everyone ⚠️ Error obteniendo datos de {coin_id}: {e}")
+            return
+
+    insert_price_row(coin_id, usd, ars)
+
+    today_local = datetime.now(ARG_TZ).date()
+    if last_daily_date is None:
+        last_daily_date = today_local
+    elif today_local != last_daily_date:
+        last_daily_date = today_local
+
+    variation_msg = ""
+    alert_prefix = None
+    if last_price_usd is not None and last_price_usd > 0:
+        change_pct = (usd - last_price_usd) / last_price_usd * 100.0
+        change_pct_txt = f"{change_pct:+.2f}%"
+        tn = float(state["thresh_normal"]) or DEFAULT_THRESH_NORMAL
+        th = float(state["thresh_high"]) or DEFAULT_THRESH_HIGH
+        if abs(change_pct) >= th:
+            alert_prefix = "🚨 ALARMA FUERTE"
+        elif abs(change_pct) >= tn:
+            alert_prefix = "📣 Alerta"
+        if alert_prefix:
+            variation_msg = f"\nCambio desde el último chequeo ({interval} min): **{change_pct_txt}**"
+    last_price_usd = usd
+    last_check_time = datetime.now(ARG_TZ)
+
+    # Generar gráfico con datos históricos
+    df_hist = get_history_df(days=1, coin_id=coin_id)
+    img_bytes = make_line_plot_png(df_hist, title=f"{coin_id.upper()} - últimas 24h")
+    file = discord.File(io.BytesIO(img_bytes), filename=f"{coin_id}_24h.png")
+
+    base_msg = (
+        f"@everyone {alert_prefix + ' ' if alert_prefix else ''}Precio actual de **{coin_id.upper()}**\n"
+        f"• 💵 USD: **${usd:,.6f}**\n"
+        f"• 🇦🇷 ARS: **${ars:,.2f}**\n"
+    )
+    if variation_msg:
+        base_msg += variation_msg
+
+    await channel.send(base_msg, file=file)
+
+@monitor_task.before_loop
+async def before_monitor():
+    await bot.wait_until_ready()
+
+# Comandos
+
+@bot.command()
+async def help(ctx):
+    msg = (
+        "**Comandos disponibles**\n"
+        "!setcanal #canal -> define el canal de avisos\n"
+        "!setmoneda <id_coingecko> -> ej: ripple, bitcoin, solana\n"
+        "!setumbrales <normal_%> <alto_%> -> ej: !setumbrales 3 7\n"
+        "!intervalo <minutos> -> cada cuánto chequear (min 1)\n"
+        "!start / !stop -> inicia/detiene las alertas\n"
+        "!precio -> precio actual + gráfico 24h\n"
+        "!historial [dias] -> muestra gráfico del historial guardado\n"
+        "!registro -> exporta el historial a CSV\n"
+    )
+    await ctx.send(msg)
+
+@bot.command()
+@commands.has_permissions(manage_guild=True)
+async def setcanal(ctx, canal: discord.TextChannel | None):
+    if canal is None:
+        await ctx.send("Usá: !setcanal #canal")
+        return
+    state["channel_id"] = canal.id
+    save_config()
+    await ctx.send(f"Canal de avisos configurado: {canal.mention}")
+
+@bot.command()
+@commands.has_permissions(manage_guild=True)
+async def setmoneda(ctx, coin_id: str | None = None):
+    if not coin_id:
+        await ctx.send("Usá: !setmoneda <id_coingecko>  (ej: ripple, bitcoin, solana)")
+        return
+    state["coin_id"] = coin_id.lower()
+    save_config()
+    await ctx.send(f"Moneda establecida: **{state['coin_id'].upper()}**")
+
+@bot.command()
+@commands.has_permissions(manage_guild=True)
+async def setumbrales(ctx, normal: float | None = None, alto: float | None = None):
+    try:
+        if normal is None or alto is None or alto < normal or normal <= 0 or alto <= 0:
+            raise ValueError
+        state["thresh_normal"] = float(normal)
+        state["thresh_high"] = float(alto)
+        save_config()
+        await ctx.send(f"Umbrales: normal {normal}% | alta {alto}%")
+    except Exception:
+        await ctx.send("Usá: !setumbrales <normal_%> <alto_%>  (ej: !setumbrales 3 7)")
+
+@bot.command()
+@commands.has_permissions(manage_guild=True)
+async def intervalo(ctx, minutos: int | None = None):
+    global monitor_task
+    if not minutos or minutos < 1:
+        await ctx.send("Usá: !intervalo <minutos>  (mínimo 1)")
+        return
+    state["interval_min"] = int(minutos)
+    save_config()
+    if monitor_task.is_running():
+        monitor_task.change_interval(minutes=state["interval_min"])
+    await ctx.send(f"Intervalo actualizado a {state['interval_min']} minutos")
+
+@bot.command()
+@commands.has_permissions(manage_guild=True)
+async def start(ctx):
+    if not state.get("channel_id"):
+        await ctx.send("Primero configurá el canal con !setcanal #canal")
+        return
+    if not monitor_task.is_running():
+        monitor_task.change_interval(minutes=state["interval_min"])
+        monitor_task.start()
+        await ctx.send("Alertas automáticas **activadas** ✅")
+    else:
+        await ctx.send("Las alertas ya están activas.")
+
+@bot.command()
+@commands.has_permissions(manage_guild=True)
+async def stop(ctx):
+    if monitor_task.is_running():
+        monitor_task.cancel()
+        await ctx.send("Alertas automáticas **detenidas** ⏸️")
+    else:
+        await ctx.send("Las alertas ya estaban detenidas.")
+
+@bot.command()
+async def precio(ctx):
+    coin_id = state["coin_id"]
+    async with aiohttp.ClientSession() as session:
+        try:
+            usd, ars = await get_prices(session, coin_id)
+        except Exception as e:
+            await ctx.send(f"Error consultando {coin_id}: {e}")
+            return
+
+    insert_price_row(coin_id, usd, ars)
+    df_hist = get_history_df(days=1, coin_id=coin_id)
+    img_bytes = make_line_plot_png(df_hist, title=f"{coin_id.upper()} - últimas 24h")
+    file = discord.File(io.BytesIO(img_bytes), filename=f"{coin_id}_24h.png")
+
+    msg = (
+        f"Precio actual de **{coin_id.upper()}**\n"
+        f"• 💵 USD: **${usd:,.6f}**\n"
+        f"• 🇦🇷 ARS: **${ars:,.2f}**"
+    )
+    await ctx.send(msg, file=file)
+
+@bot.command()
+async def historial(ctx, dias: int | None = None):
+    df = get_history_df(days=dias, coin_id=state["coin_id"]) if dias else get_history_df(coin_id=state["coin_id"])
+    if df.empty:
+        await ctx.send("Aún no hay historial guardado.")
+        return
+    df_plot = df.copy()
+    df_plot["ts"] = pd.to_datetime(df_plot["ts_utc"])
+    fig, ax = plt.subplots(figsize=(8, 3))
+    ax.plot(df_plot["ts"], df_plot["price_usd"])
+    ax.set_title(f"Historial guardado {state['coin_id'].upper()} (USD)")
+    ax.set_xlabel("Fecha/Hora (ARG)")
+    ax.set_ylabel("USD")
+    fig.autofmt_xdate()
+    buf = io.BytesIO()
+    plt.tight_layout()
+    plt.savefig(buf, format="png", dpi=140)
+    plt.close(fig)
+    buf.seek(0)
+    file = discord.File(buf, filename="historial.png")
+    await ctx.send(file=file)
+
+@bot.command()
+async def registro(ctx):
+    df = get_history_df(coin_id=state["coin_id"])
+    if df.empty:
+        await ctx.send("Aún no hay registros.")
+        return
+    csv_bytes = df.to_csv(index=False).encode("utf-8")
+    file = discord.File(io.BytesIO(csv_bytes), filename="historial.csv")
+    await ctx.send("Acá tenés el CSV con el historial:", file=file)
+
+
+# Eventos base
+
+@bot.event
+async def on_ready():
+    load_config()
+    init_db()
+    if monitor_task.is_running():
+        monitor_task.change_interval(minutes=state["interval_min"])
+    print(f"Bot conectado como {bot.user}")
+
+
+# Ejecutar bot
+
+if __name__ == "__main__":
+    DISCORD_TOKEN = os.environ.get("DISCORD_TOKEN")  # O poner tu token directo aquí
+    if not DISCORD_TOKEN:
+        print("ERROR: No se encontró variable de entorno DISCORD_TOKEN")
+    else:
+        bot.run(DISCORD_TOKEN)

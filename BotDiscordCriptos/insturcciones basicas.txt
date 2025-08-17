@@ -1,0 +1,18 @@
+instrucciones basica para crear el bot de discord
+
+primero ir a https://discord.com/developers/applications
+
+click en New Aplication 
+
+van a la seccion "Bot" y activan presence intent , message content intent , server member intent , privileged gateway intents
+
+en permisos mas abajo marcan como administrador
+
+luego le dan en Reset Token y lo copian (no compartirlo con nadie) 
+
+luego ya deberian poder encender el bot
+
+en informacion general debera salir application ID eso lo copian y pegan aqui
+https://discord.com/oauth2/authorize?client_id=CLIENT_ID&scope=bot&permissions=8
+
+solo cabian CLIENT_ID por su ID

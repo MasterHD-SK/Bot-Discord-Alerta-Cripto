@@ -1,0 +1,10 @@
+Discord Crypto Alert Bot
+Funciones principales:
+- !setcanal #canal -> define el canal de avisos
+- !setmoneda <id_coingecko> -> ejemplo: ripple, bitcoin, ethereum
+- !setumbrales <normal_%> <alto_%> -> ej: !setumbrales 3 7
+- !intervalo <minutos> -> intervalo de chequeo (por defecto 5 minutos)
+- !start / !stop -> inicia o detiene las alertas automáticas
+- !precio -> muestra precio actual (USD y ARS)
+- !historial [dias] -> muestra gráfico e info del historial guardado
+- !registro -> exporta el historial a CSV

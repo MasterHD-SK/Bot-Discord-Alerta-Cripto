@@ -1,0 +1,4 @@
+//esto quisas algunos ya saben pero una forma mas seguro de hacer el bot de discord actual para no poner en peligro el token del bot es abriendo powershell como administrador
+y poner el siguiente comando $Env:DISCORD_TOKEN="TOKEN AQUI"
+
+luego ejecutar el bot dentro de la misma ventana de powershell
